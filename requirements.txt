@@ -1,0 +1,16 @@
+# I pinned these versions to the ones I developed and tested this project
+# against. I list only what the project actually imports so the
+# environment stays lean. Note that I deliberately do NOT depend on
+# scipy: I implement the normal CDF/inverse-CDF I need for the Basel
+# capital formula myself in src/utils/stat_functions.py using only the
+# standard library, so the most important calculation in this project
+# has no black-box dependency.
+
+pandas==2.2.2
+numpy==1.26.4
+scikit-learn==1.4.2
+xgboost==2.0.3
+matplotlib==3.8.4
+seaborn==0.13.2
+pytest==8.2.0
+pytest-cov==5.0.0

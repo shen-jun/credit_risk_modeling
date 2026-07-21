@@ -1,0 +1,493 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage{amsfonts}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    filecolor=magenta,
+    urlcolor=cyan,
+    pdftitle={Mathematical and Logical Foundations of My Basel Credit Risk Platform},
+    pdfpagemode=FullScreen,
+}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Nn}{\mathcal{N}}
+
+\title{\textbf{Project: Credit Risk Modeling}}
+\author{Jun Shen}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+I wrote this document to explain, in full mathematical detail, every formula I implemented in this
+project's source code. I did not want the codebase to contain a single line of statistics or
+regulatory arithmetic that I could not personally justify from first principles, so this file walks
+through the same order the code is organized in: data-driven feature scoring (WOE/IV), the credit
+scorecard (logistic regression and points scaling), the three Basel risk components (PD, LGD, EAD),
+the Basel II/III Internal Ratings-Based capital formula, the resulting regulatory capital metrics,
+model validation statistics, and my single-factor stress testing methodology.
+\end{abstract}
+
+\tableofcontents
+
+% ============================================================================
+\section{Notation}
+% ============================================================================
+Throughout this document I use the following notation, matching the variable names I use in the
+Python source code wherever practical:
+\begin{itemize}[noitemsep]
+    \item $N(\cdot)$ - the standard normal cumulative distribution function (CDF).
+    \item $G(\cdot) = N^{-1}(\cdot)$ - the inverse standard normal CDF (the quantile function).
+    \item $\mathrm{PD}$ - Probability of Default, the probability an obligor defaults within my
+          modeling horizon (12 months).
+    \item $\mathrm{LGD}$ - Loss Given Default, the fraction of exposure not recovered after default.
+    \item $\mathrm{EAD}$ - Exposure at Default, the dollar exposure outstanding at the moment of default.
+    \item $R$ - asset correlation, the sensitivity of an individual obligor's creditworthiness to the
+          systematic (macroeconomic) risk factor.
+    \item $K$ - the Basel unit capital requirement (capital required per \$1 of exposure).
+\end{itemize}
+
+% ============================================================================
+\section{Weight of Evidence and Information Value}
+% ============================================================================
+
+\subsection{Why I use WOE binning}
+Before I fit any model, I want to know how predictive each raw variable is of the default outcome,
+and I want a transformation that turns any variable - continuous or categorical - into a single,
+monotonic, model-friendly numeric scale. Weight of Evidence (WOE) binning, the standard tool in
+retail credit scoring, does both.
+
+\subsection{Definition}
+I partition a feature's range into $K$ bins (equal-frequency deciles for continuous features, one bin
+per category for categorical features). Let $\mathrm{Good}_i$ and $\mathrm{Bad}_i$ be the number of
+non-defaulted and defaulted observations in bin $i$, and let $\mathrm{Good}_{\text{total}}$ and
+$\mathrm{Bad}_{\text{total}}$ be the totals across the whole sample. I define:
+
+\begin{equation}
+\mathrm{WOE}_i = \ln \left( \frac{\mathrm{Good}_i / \mathrm{Good}_{\text{total}}}{\mathrm{Bad}_i / \mathrm{Bad}_{\text{total}}} \right)
+\end{equation}
+
+A positive $\mathrm{WOE}_i$ means bin $i$ contains a higher share of good borrowers than the portfolio
+average - it is a comparatively safe bin. A negative $\mathrm{WOE}_i$ means the opposite. I implement
+this exactly in \texttt{src/utils/helpers.py:compute\_woe\_and\_iv\_for\_bin} and
+\texttt{src/features/woe\_binning.py}.
+
+When either $\mathrm{Good}_i$ or $\mathrm{Bad}_i$ is zero, the formula above is undefined (division by
+zero or $\ln(0)$). I follow standard industry practice and substitute a small constant
+($\epsilon = 0.5$) for the zero count before computing WOE.
+
+\subsection{Information Value}
+The Information Value (IV) of a feature aggregates the WOE across all its bins into a single number
+measuring the feature's overall predictive strength:
+
+\begin{equation}
+\mathrm{IV} = \sum_{i=1}^{K} \left( \frac{\mathrm{Good}_i}{\mathrm{Good}_{\text{total}}} - \frac{\mathrm{Bad}_i}{\mathrm{Bad}_{\text{total}}} \right) \times \mathrm{WOE}_i
+\end{equation}
+
+I use the conventional industry rule-of-thumb bands to classify feature strength, which I encode in
+\texttt{config/config.py} and apply in \texttt{WOEBinning.interpret\_iv\_strength}:
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+IV range & Interpretation \\
+\midrule
+$\mathrm{IV} < 0.02$ & Not predictive \\
+$0.02 \le \mathrm{IV} < 0.10$ & Weak predictor \\
+$0.10 \le \mathrm{IV} < 0.30$ & Medium predictor \\
+$0.30 \le \mathrm{IV} < 0.50$ & Strong predictor \\
+$\mathrm{IV} \ge 0.50$ & Suspiciously strong - I treat this as a signal of possible data leakage \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+I only keep features with $0.02 \le \mathrm{IV} < 0.50$ in my final scorecard/PD feature set
+(\texttt{FeatureEngineer.fit\_woe\_and\_select\_features}).
+
+% ============================================================================
+\section{Logistic Regression and the Credit Scorecard}
+% ============================================================================
+
+\subsection{Logistic regression on WOE-transformed features}
+I fit a logistic regression where the target $y_j \in \{0,1\}$ equals $1$ if borrower $j$ defaulted.
+Using the WOE-transformed features $x_{j,1}, \dots, x_{j,p}$ as inputs, the model estimates:
+
+\begin{equation}
+P(y_j = 1 \mid x_j) = \frac{1}{1 + \exp\left( -\left( \beta_0 + \sum_{k=1}^{p} \beta_k x_{j,k} \right) \right)}
+\end{equation}
+
+Equivalently, the log-odds of default is linear in the WOE features:
+
+\begin{equation}
+\ln \left( \frac{P(y_j=1)}{1 - P(y_j=1)} \right) = \beta_0 + \sum_{k=1}^{p} \beta_k x_{j,k}
+\end{equation}
+
+I fit $\beta_0, \beta_1, \dots, \beta_p$ by maximum likelihood using scikit-learn's
+\texttt{LogisticRegression} in \texttt{src/scorecard/scorecard\_model.py}.
+
+Using WOE-transformed inputs rather than raw feature values is what makes this a genuine
+\emph{scorecard} model rather than a plain logistic regression: because WOE is itself a log-odds
+ratio, the fitted coefficient $\beta_k$ has a direct, additive interpretation as "points contributed
+per unit of WOE" once I rescale into the points system below.
+
+\subsection{Points-to-Double-Odds (PDO) scaling}
+I want the final output to be a familiar three-digit \emph{credit score}, not a raw probability. The
+industry-standard way to build this is the Points-to-Double-Odds (PDO) transform. I define this in
+terms of \emph{good:bad odds} $\mathrm{Odds} = P(\text{good})/P(\text{bad})$ (note this is the inverse
+convention of default probability), and I want:
+
+\begin{itemize}[noitemsep]
+    \item A borrower at $\mathrm{Odds} = \mathrm{BaseOdds}$ to score exactly $\mathrm{BaseScore}$ points.
+    \item Every increase of $\mathrm{PDO}$ points to exactly double the good:bad odds.
+\end{itemize}
+
+I define the score as a linear function of the log-odds of being good:
+
+\begin{equation}
+\mathrm{Score} = \mathrm{Offset} + \mathrm{Factor} \times \ln(\mathrm{Odds}_{\text{good}})
+\end{equation}
+
+The "double the odds every PDO points" requirement means:
+
+\begin{equation}
+\mathrm{Offset} + \mathrm{Factor} \times \ln(2 \cdot \mathrm{Odds}) = \mathrm{Offset} + \mathrm{Factor} \times \ln(\mathrm{Odds}) + \mathrm{PDO}
+\end{equation}
+
+Subtracting the two equations, $\mathrm{Factor} \times \ln(2) = \mathrm{PDO}$, so:
+
+\begin{equation}
+\boxed{\mathrm{Factor} = \frac{\mathrm{PDO}}{\ln(2)}}
+\end{equation}
+
+Anchoring at the base point, $\mathrm{BaseScore} = \mathrm{Offset} + \mathrm{Factor}\times\ln(\mathrm{BaseOdds})$, so:
+
+\begin{equation}
+\boxed{\mathrm{Offset} = \mathrm{BaseScore} - \mathrm{Factor} \times \ln(\mathrm{BaseOdds})}
+\end{equation}
+
+I use $\mathrm{BaseScore}=600$, $\mathrm{BaseOdds}=50$ (50 good borrowers per 1 bad borrower), and
+$\mathrm{PDO}=20$ throughout this project (\texttt{config/config.py}), giving
+$\mathrm{Factor} = 20/\ln(2) \approx 28.85$ and $\mathrm{Offset} = 600 - 28.85\ln(50) \approx 487.12$.
+
+Because my logistic regression is fit on $P(\text{default}=1)$, and my score should increase with
+\emph{safety}, I flip the sign when computing the log-odds fed into the scaling formula:
+
+\begin{equation}
+\ln(\mathrm{Odds}_{\text{good}}) = -\left( \beta_0 + \sum_{k=1}^{p} \beta_k x_{j,k} \right)
+\end{equation}
+
+which is exactly what \texttt{ScorecardModel.\_compute\_good\_log\_odds} computes.
+
+% ============================================================================
+\section{The Three Basel Risk Components}
+% ============================================================================
+
+\subsection{Probability of Default (PD)}
+$\mathrm{PD}$ is the probability, estimated over a fixed horizon (I use 12 months, matching the
+regulatory standard for performing exposures), that an obligor transitions into default. I estimate
+$\mathrm{PD}$ with four alternative classifiers - logistic regression, decision tree, random forest,
+and XGBoost - all implemented behind the common \texttt{PDModel} interface in
+\texttt{src/models/pd\_model.py}, each producing $\widehat{\mathrm{PD}}_j = P(y_j = 1 \mid x_j) \in [0,1]$.
+
+\subsection{Loss Given Default (LGD)}
+$\mathrm{LGD}$ is the fraction of $\mathrm{EAD}$ that is \emph{not} recovered once a default has
+occurred:
+
+\begin{equation}
+\mathrm{LGD}_j = 1 - \mathrm{RecoveryRate}_j = 1 - \frac{\mathrm{Recoveries}_j}{\mathrm{EAD}_j}
+\end{equation}
+
+I only observe $\mathrm{LGD}$ for loans that have actually defaulted, so \texttt{LGDModel} is trained
+exclusively on the defaulted subpopulation. I clip every prediction into $[0,1]$ since a fraction
+cannot be negative or exceed $100\%$.
+
+\subsection{Exposure at Default (EAD)}
+$\mathrm{EAD}$ is the total outstanding dollar exposure at the moment of default. For the closed-end
+installment loans in this portfolio (no revolving undrawn commitment), $\mathrm{EAD}$ is essentially
+the outstanding principal balance. \texttt{EADModel} predicts this directly, subject to two hard
+business constraints: $\mathrm{EAD} \ge 0$, and (when a cap is supplied) $\mathrm{EAD} \le$ the loan's
+original funded amount.
+
+% ============================================================================
+\section{The Basel IRB Capital Formula}
+% ============================================================================
+
+\subsection{The Asymptotic Single Risk Factor (ASRF) model}
+The Basel Internal Ratings-Based (IRB) capital formula is derived from a one-factor Merton-Vasicek
+credit portfolio model. Each obligor $i$ has a latent, standardized "asset value" $A_i$ driven by a
+single systematic (macroeconomic) factor $Z \sim \Nn(0,1)$ shared by every obligor in the portfolio,
+plus an idiosyncratic, obligor-specific factor $\varepsilon_i \sim \Nn(0,1)$ independent across obligors:
+
+\begin{equation}
+A_i = \sqrt{R} \, Z + \sqrt{1 - R} \, \varepsilon_i
+\end{equation}
+
+where $R \in [0,1]$ is the asset correlation - how much of an obligor's fortunes is explained by the
+shared economy versus idiosyncratic, obligor-specific factors. Obligor $i$ defaults if $A_i$ falls
+below a threshold $c_i$. Because $A_i \sim \Nn(0,1)$ unconditionally, the unconditional default
+probability is $\mathrm{PD}_i = N(c_i)$, so $c_i = G(\mathrm{PD}_i)$.
+
+Under the "asymptotic" assumption (an infinitely fine-grained, well-diversified portfolio with respect
+to idiosyncratic risk - only the systematic factor $Z$ survives portfolio diversification), the
+$\alpha$-quantile of the portfolio-wide loss distribution has a closed form. Conditioning on the
+$1-\alpha$ worst realization of $Z$ (i.e. $Z = -G(\alpha)$, matching Basel's $\alpha = 99.9\%$
+confidence level) gives the \textbf{worst-case default rate}:
+
+\begin{equation}
+\mathrm{WCDR} = N\!\left( \frac{G(\mathrm{PD}) + \sqrt{R}\,G(\alpha)}{\sqrt{1-R}} \right)
+= N\!\left( \sqrt{\tfrac{1}{1-R}}\,G(\mathrm{PD}) + \sqrt{\tfrac{R}{1-R}}\,G(\alpha) \right)
+\end{equation}
+
+with $\alpha = 0.999$, i.e. $G(\alpha) = G(0.999) \approx 3.0902$.
+
+\subsection{Unit capital requirement K}
+The unit capital requirement is the 99.9\% worst-case loss rate, minus the portion of loss that is
+already covered by expected-loss provisioning ($\mathrm{PD}\times\mathrm{LGD}$):
+
+\begin{equation}
+\boxed{K = \mathrm{LGD}\times N\!\left( \sqrt{\tfrac{1}{1-R}}\,G(\mathrm{PD}) + \sqrt{\tfrac{R}{1-R}}\,G(0.999) \right) - \mathrm{PD}\times\mathrm{LGD}}
+\end{equation}
+
+I implement this exactly in \texttt{BaselEngine.capital\_requirement\_k}. For corporate/sovereign/bank
+exposures, Basel additionally applies a maturity adjustment factor; I do not apply one here because
+Basel explicitly waives the maturity adjustment for retail exposures, which is the exposure class of
+this entire portfolio.
+
+\subsection{Retail asset correlation}
+Basel does not use a single constant $R$ for retail exposures. Instead, for "other retail" exposures
+(non-mortgage, non-revolving - exactly the closed-end installment loan class in this project), $R$ is a
+decreasing function of $\mathrm{PD}$, reflecting empirical evidence that riskier retail borrowers'
+defaults are less driven by the shared economy and more by idiosyncratic factors (job loss, medical
+bills, etc.):
+
+\begin{equation}
+\boxed{R(\mathrm{PD}) = 0.03 \times \frac{1 - e^{-35\,\mathrm{PD}}}{1 - e^{-35}} + 0.16 \times \left(1 - \frac{1 - e^{-35\,\mathrm{PD}}}{1 - e^{-35}}\right)}
+\end{equation}
+
+This interpolates smoothly between $R=0.16$ (as $\mathrm{PD}\to 0$) and $R=0.03$ (as $\mathrm{PD}\to 1$).
+I implement this in \texttt{BaselEngine.retail\_correlation}.
+
+\subsection{Expected Loss, Unexpected Loss, and Risk-Weighted Assets}
+
+\begin{align}
+\mathrm{EL} &= \mathrm{PD} \times \mathrm{LGD} \times \mathrm{EAD} \\
+\mathrm{UL} &= K \times \mathrm{EAD} \\
+\mathrm{RWA} &= K \times 12.5 \times \mathrm{EAD}
+\end{align}
+
+The constant $12.5$ is exactly $1/0.08$, the reciprocal of the Basel minimum Total Capital Ratio of
+8\%. Multiplying the unit capital requirement by 12.5 converts it into a Risk-Weighted Asset amount
+such that applying the 8\% minimum ratio to that RWA reproduces exactly the dollar capital requirement
+$K \times \mathrm{EAD}$ I originally computed. I implement all three in \texttt{BaselEngine}.
+
+\subsection{Regulatory capital tiers}
+Given total portfolio RWA, Basel III sets minimum capital ratios for three capital tiers plus a capital
+conservation buffer:
+
+\begin{align}
+\mathrm{CET1\ requirement} &= 4.5\% \times \mathrm{RWA} \\
+\mathrm{Tier\ 1\ requirement} &= 6.0\% \times \mathrm{RWA} \\
+\mathrm{Total\ Capital\ requirement} &= 8.0\% \times \mathrm{RWA} \\
+\mathrm{Capital\ Conservation\ Buffer} &= 2.5\% \times \mathrm{RWA}
+\end{align}
+
+By construction, $\mathrm{CET1} \le \mathrm{Tier\ 1} \le \mathrm{Total\ Capital}$, a property I check
+directly in my unit tests.
+
+\subsection{Standardized Approach comparison}
+Under the Basel Standardized Approach (no internal PD/LGD model), "regulatory retail" exposures receive
+a flat risk weight of 75\%:
+
+\begin{equation}
+\mathrm{RWA}_{\text{standardized}} = 0.75 \times \mathrm{EAD}
+\end{equation}
+
+Comparing $\mathrm{RWA}_{\text{IRB}}$ against $\mathrm{RWA}_{\text{standardized}}$ tells a bank how much
+capital relief (or capital penalty) it earns by building and validating an internal ratings model
+instead of using the flat regulatory weight.
+
+\subsection{Provision shortfall / surplus}
+Basel requires a bank to compare its total regulatory Expected Loss against its total eligible
+accounting credit-loss provisions:
+
+\begin{equation}
+\Delta = \mathrm{EL}_{\text{total}} - \mathrm{Provisions}_{\text{total}}
+\end{equation}
+
+If $\Delta > 0$ (provisions are insufficient), the shortfall $\Delta$ is deducted directly from CET1
+capital. If $\Delta < 0$ (provisions exceed EL), the surplus $|\Delta|$ may be added back to Tier 2
+capital, subject to a regulatory cap of 0.6\% of credit-risk RWA. I implement the comparison in
+\texttt{BaselEngine.provision\_shortfall\_or\_surplus}; the 0.6\% cap is applied by the caller once RWA
+is known.
+
+% ============================================================================
+\section{My Standalone Implementation of the Normal CDF and its Inverse}
+% ============================================================================
+I deliberately do not depend on \texttt{scipy.stats.norm} anywhere in this project, since the Basel
+capital formula - the single most consequential calculation here - should not depend on a large,
+compiled, external statistics library I cannot fully audit. I implement both functions myself in
+\texttt{src/utils/stat\_functions.py} using only Python's standard library \texttt{math} module.
+
+\subsection{Normal CDF}
+The standard normal CDF has an exact closed form in terms of the error function:
+
+\begin{equation}
+N(x) = \frac{1}{2}\left(1 + \mathrm{erf}\!\left(\frac{x}{\sqrt{2}}\right)\right)
+\end{equation}
+
+\texttt{math.erf} is implemented to full double precision in the Python standard library, so this is
+not an approximation - it is exact to machine precision.
+
+\subsection{Inverse normal CDF}
+The inverse, $G(p) = N^{-1}(p)$, has no closed form. I use Peter Acklam's well-known rational
+approximation, which splits the domain $(0,1)$ into a lower tail ($p < 0.02425$), a central region, and
+an upper tail (by symmetry, the mirror image of the lower tail), each with its own minimax rational
+polynomial fit. This approximation alone is accurate to about $1.15\times10^{-9}$ across the entire
+domain. I then apply one step of Halley's rational method to sharpen the result further:
+
+\begin{equation}
+x_{\text{refined}} = x - \frac{e}{\phi(x)\left(1 + \dfrac{x\,e}{2\,\phi(x)}\right)}, \qquad e = N(x) - p
+\end{equation}
+
+where $\phi(x) = \frac{1}{\sqrt{2\pi}}e^{-x^2/2}$ is the standard normal density. This single Halley
+step pushes the residual error down to essentially machine precision ($< 10^{-15}$ relative error) for
+all $p$ in the interior of $(0,1)$. I verify this numerically in my test suite by checking that
+$N(G(p)) = p$ to within $10^{-8}$ across a grid of $p$ values, and by checking $G(p)$ against several
+well-known textbook quantiles (e.g. $G(0.975)\approx1.959964$, $G(0.999)\approx3.090232$).
+
+% ============================================================================
+\section{Model Validation Statistics}
+% ============================================================================
+
+\subsection{ROC AUC and the Gini coefficient}
+The Area Under the ROC Curve (AUC) is the probability that a randomly chosen defaulter receives a
+higher predicted PD than a randomly chosen non-defaulter. The Gini coefficient used throughout credit
+scoring practice relates to AUC by:
+
+\begin{equation}
+\mathrm{Gini} = 2 \times \mathrm{AUC} - 1
+\end{equation}
+
+This identity follows directly from the geometric relationship between the ROC curve and the Lorenz-like
+"power curve" used to define Gini in the credit scoring literature - both areas are measured relative to
+the same $45$-degree line of no discrimination, and the Gini curve is a rescaled/reflected version of the ROC
+curve.
+
+\subsection{Kolmogorov-Smirnov (KS) statistic}
+Let $F_{\text{good}}(s)$ and $F_{\text{bad}}(s)$ be the cumulative distribution functions of the model
+score $s$ among good and bad borrowers respectively. The KS statistic is:
+
+\begin{equation}
+\mathrm{KS} = \max_{s} \left| F_{\text{good}}(s) - F_{\text{bad}}(s) \right|
+\end{equation}
+
+I compute this in \texttt{ModelValidator.compute\_ks\_statistic} by sorting all observations by score
+and walking through them once, maintaining a running cumulative count of goods seen so far and bads seen
+so far, and tracking the maximum absolute gap between the two cumulative fractions.
+
+\subsection{Population Stability Index (PSI) and Characteristic Stability Index (CSI)}
+Given a baseline ("expected") distribution and a current ("actual") distribution of a score or feature,
+partitioned into the same $K$ bins:
+
+\begin{equation}
+\mathrm{PSI} = \sum_{i=1}^{K} \left( \mathrm{Actual\%}_i - \mathrm{Expected\%}_i \right) \times \ln\!\left( \frac{\mathrm{Actual\%}_i}{\mathrm{Expected\%}_i} \right)
+\end{equation}
+
+I use the industry rule of thumb: $\mathrm{PSI} < 0.10$ indicates a stable population; $0.10$-$0.25$
+indicates a minor shift worth monitoring; $\mathrm{PSI} > 0.25$ indicates a significant shift that
+warrants investigation or model retraining. The Characteristic Stability Index (CSI) is exactly the same
+formula applied to an individual input feature instead of the final score, letting me see which specific
+variables have drifted.
+
+\subsection{Calibration}
+I group loans into deciles of predicted PD and compare, within each decile, the average predicted PD
+against the observed default rate:
+
+\begin{equation}
+\mathrm{CalibrationGap}_i = \overline{\widehat{\mathrm{PD}}}_i - \overline{y}_i
+\end{equation}
+
+A well-calibrated model has $\mathrm{CalibrationGap}_i \approx 0$ in every decile.
+
+% ============================================================================
+\section{Stress Testing Methodology}
+% ============================================================================
+
+\subsection{Why I do not reuse the Basel WCDR formula directly}
+It is tempting to reuse the Basel worst-case-default-rate formula from Section 4.2 directly as a stress
+test, by simply plugging in a scenario-specific $Z$ instead of the fixed regulatory $G(0.999)$. I want to
+flag explicitly why I did \emph{not} do this, since it is a subtlety I only fully appreciated while
+building and testing this module.
+
+The WCDR formula,
+
+\begin{equation}
+\mathrm{WCDR}(Z) = N\!\left( \frac{G(\mathrm{PD}) - \sqrt{R}\,Z}{\sqrt{1-R}} \right),
+\end{equation}
+
+is the \emph{conditional} default probability given a realization $Z$ of the systematic factor. Because
+$N(\cdot)$ is a nonlinear function, Jensen's inequality tells me that plugging in $Z=0$ (the
+\emph{average} value of the systematic factor) does \emph{not} return $\mathrm{PD}$:
+
+\begin{equation}
+N\!\left(\frac{G(\mathrm{PD})}{\sqrt{1-R}}\right) \neq \mathrm{PD} \quad \text{in general (unless } R = 0 \text{)}
+\end{equation}
+
+That is mathematically correct and exactly what Basel intends - $\mathrm{PD}$ is defined as the
+\emph{average} of $\mathrm{WCDR}(Z)$ over the distribution of $Z$, not the value of $\mathrm{WCDR}$ at
+$Z$'s average. But it makes this formula the wrong tool for a scenario-comparison stress test, where I
+specifically need my "baseline" scenario ($Z=0$, no stress) to reproduce today's reported PD exactly, so
+that every other scenario can be read as a clean, interpretable delta against it.
+
+\subsection{The formula I actually use}
+Instead, I use a simpler single-factor Z-score shift that does not divide by $\sqrt{1-R}$:
+
+\begin{equation}
+\boxed{\mathrm{PD}_{\text{stressed}}(Z) = N\big( G(\mathrm{PD}_{\text{base}}) - \sqrt{R}\, Z \big)}
+\end{equation}
+
+At $Z=0$ this collapses to $N(G(\mathrm{PD}_{\text{base}})) = \mathrm{PD}_{\text{base}}$ exactly, by
+construction. For an adverse scenario I set $Z<0$ (in my sign convention, negative $Z$ represents a bad
+macroeconomic outcome), which increases the argument of $N(\cdot)$ and therefore increases the stressed
+PD, since $N(\cdot)$ is monotonically increasing; more negative $Z$ produces a larger increase. I still
+use the same retail correlation $R(\mathrm{PD}_{\text{base}})$ from Section 4.3 for each obligor, so the
+stress test remains methodologically anchored to the same asset-correlation structure as the Basel
+capital formula itself - I am reusing the same $R$, just applying a different (and, for this specific
+comparative-scenario use case, more appropriate) transform of it.
+
+\subsection{Scenario design}
+I define five scenarios in \texttt{config.STRESS\_SCENARIOS}, each with a systematic shock $Z$ and a
+multiplicative LGD haircut $m \ge 1$ (recoveries are typically weaker in a downturn, so I scale
+$\mathrm{LGD}_{\text{stressed}} = \min(1, m \times \mathrm{LGD}_{\text{base}})$):
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+Scenario & $Z$ & LGD multiplier \\
+\midrule
+Baseline & 0.0 & 1.00 \\
+Moderate recession & -1.0 & 1.05 \\
+High unemployment & -1.5 & 1.10 \\
+Interest rate shock & -1.2 & 1.08 \\
+Severe recession & -2.0 & 1.20 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+I hold EAD constant across scenarios, since the loans in this portfolio are closed-end installment
+loans with no revolving undrawn commitment to draw down under stress. For each scenario I recompute
+$\mathrm{PD}_{\text{stressed}}$ and $\mathrm{LGD}_{\text{stressed}}$ loan by loan, then feed both back
+into the same \texttt{BaselEngine.calculate\_portfolio\_metrics} method used for the unstressed
+portfolio, so the stressed Expected Loss, RWA, and capital requirements are computed with exactly the
+same regulatory arithmetic as the baseline - only the risk parameter inputs change.
+
+\end{document}
